@@ -173,11 +173,14 @@ fn three_consecutive_sweep_failures_freeze_trading() {
         "one or two failures are noise, not a freeze"
     );
     c.on_reconcile_failed(err, 3);
-    assert!(c.risk.is_killed());
-    let e = c
-        .place(order(FillPolicy::Taker, dec!(0.4), dec!(1), "k1"), 0, 4)
-        .unwrap_err();
-    assert_eq!(e.code, CoreErrorCode::KillSwitchActive);
+    // Loss-only freeze policy: reconciliation sweep failures are alert-only
+    // and never trip the kill switch or block orders.
+    assert!(!c.risk.is_killed());
+    assert!(
+        c.place(order(FillPolicy::Taker, dec!(0.4), dec!(1), "k1"), 0, 4)
+            .is_ok(),
+        "sweep failures must not block order placement"
+    );
 }
 
 #[test]
@@ -906,11 +909,31 @@ fn vanished_partial_sweep_releases_the_remaining_reservation() {
         "0.40 × 3 unfilled shares stay committed"
     );
 
-    let report = c
+    // Inside the 10s REST indexing grace window, a partially-filled live order
+    // is protected against premature cancellation.
+    let early = c
         .reconcile(VenueSnapshot {
             open_order_ids: vec![],
             trades: vec![],
             now_ms: 4,
+        })
+        .unwrap();
+    assert!(
+        early.actions.is_empty(),
+        "partially-filled live order must survive inside the 10s grace window"
+    );
+    assert_eq!(
+        c.ome().get(&id).unwrap().status,
+        OrderStatus::PartiallyFilled
+    );
+
+    // Past the 10s grace window, the vanished partial order is marked Cancelled
+    // and its remaining unfilled reservation is released.
+    let report = c
+        .reconcile(VenueSnapshot {
+            open_order_ids: vec![],
+            trades: vec![],
+            now_ms: 20_000,
         })
         .unwrap();
     assert!(
@@ -925,7 +948,7 @@ fn vanished_partial_sweep_releases_the_remaining_reservation() {
         Decimal::ZERO,
         "the remaining hold leaves with the cancelled order"
     );
-    assert!(c.run_accounting_audit(5).ok);
+    assert!(c.run_accounting_audit(20_001).ok);
 }
 
 /// issue #930: the venue's own refusal text (e.g. the 5-share minimum
@@ -987,6 +1010,108 @@ fn a_rejected_order_row_carries_the_venue_reason() {
         "a non-rejected snapshot carries no reason"
     );
     assert!(c.run_accounting_audit(3).ok, "the reject stays auditable");
+}
+
+#[test]
+fn reject_live_result_preserves_raw_venue_error_when_message_is_generic() {
+    let mut c = live_core(dec!(10));
+    let (id, _) = c
+        .place(order(FillPolicy::Taker, dec!(0.40), dec!(5), "k-raw"), 0, 1)
+        .unwrap();
+    let err = CoreError::new(CoreErrorCode::WouldCross, "venue request failed").with_raw(
+        "POST /order -> status 400: {\"error\":\"no orders found to match with FAK order\"}",
+    );
+    c.reject_live_result(&id, Some(err), 2).unwrap();
+    let reason = c
+        .ome()
+        .get(&id)
+        .and_then(|o| o.rejected_reason.as_deref())
+        .unwrap_or("");
+    assert!(
+        reason.contains("WouldCross") && reason.contains("no orders found to match with FAK"),
+        "raw Polymarket refusal must surface in rejected_reason, got: {reason}"
+    );
+}
+
+#[test]
+fn live_mode_enforces_strict_integer_shares_and_closes_sub_unit_sell_dust() {
+    let mut c = live_core(dec!(20));
+    // Fractional BUY size in LIVE mode is strictly truncated to an integer.
+    let (buy_id, _) = c
+        .place(
+            order(FillPolicy::Taker, dec!(0.50), dec!(5.396824), "k-int-buy"),
+            0,
+            1,
+        )
+        .unwrap();
+    assert_eq!(c.ome().get(&buy_id).unwrap().size, dec!(5));
+
+    // Sub-1-share LIVE order is refused cleanly.
+    let sub_unit = c.place(
+        order(FillPolicy::Taker, dec!(0.50), dec!(0.39), "k-sub-unit"),
+        0,
+        2,
+    );
+    assert!(
+        sub_unit.is_err(),
+        "LIVE mode must refuse orders below 1 whole share"
+    );
+
+    // Simulate a Polymarket price-improved BUY fill returning 5.396824 shares,
+    // followed by an integer 5-share SELL: the 0.396824 residual dust must close
+    // the position cleanly instead of trapping the account.
+    c.bind_venue(&buy_id, "v-buy-1".into(), 3).unwrap();
+    c.ingest_fill(
+        Fill {
+            order_id: buy_id,
+            trade_id: Some("t-buy-1".into()),
+            token_id: "tok".into(),
+            side: Side::Buy,
+            price: dec!(0.50),
+            size: dec!(5.396824),
+            status: FillStatus::Confirmed,
+            ts_ms: 4,
+            tx_hash: None,
+            maker: Some(false),
+            account_id: crate::model::default_account_id(),
+            venue_fee_usd: None,
+        },
+        4,
+    )
+    .unwrap();
+    assert_eq!(c.positions().open_positions().len(), 1);
+
+    let mut sell_req = order(FillPolicy::Taker, dec!(0.40), dec!(5.396824), "k-int-sell");
+    sell_req.side = Side::Sell;
+    let (sell_id, _) = c.place(sell_req, 0, 5).unwrap();
+    assert_eq!(
+        c.ome().get(&sell_id).unwrap().size,
+        dec!(5),
+        "LIVE SELL must truncate fractional shares to integer"
+    );
+    c.bind_venue(&sell_id, "v-sell-1".into(), 6).unwrap();
+    c.ingest_fill(
+        Fill {
+            order_id: sell_id,
+            trade_id: Some("t-sell-1".into()),
+            token_id: "tok".into(),
+            side: Side::Sell,
+            price: dec!(0.40),
+            size: dec!(5),
+            status: FillStatus::Confirmed,
+            ts_ms: 7,
+            tx_hash: None,
+            maker: Some(false),
+            account_id: crate::model::default_account_id(),
+            venue_fee_usd: None,
+        },
+        7,
+    )
+    .unwrap();
+    assert!(
+        c.positions().open_positions().is_empty(),
+        "sub-1-share residual dust after LIVE integer SELL must close the position"
+    );
 }
 
 /// #8/#18: the queue is capped so a stalled bridge cannot grow it for ever, but a

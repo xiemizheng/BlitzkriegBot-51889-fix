@@ -241,8 +241,7 @@ impl Core {
     /// ledger. The call convention, the order and the semantics of every
     /// existing gate are untouched.
     pub(crate) fn refuse_unsubscribed_duration(&self, req: &OrderRequest) -> CoreResult<()> {
-        // The #174 hatch: closing intents are never family-gated.
-        if crate::risk::is_close_intent(&req.internal_key) {
+        if crate::risk::is_close_order(req) {
             return Ok(());
         }
         let subs = self.account_duration_subscriptions(&req.account_id);
@@ -281,7 +280,7 @@ impl Core {
     /// `AccountLimit`. Close intents are always exempt, and an empty
     /// `Account::assets` (or blank `req.asset`) means unrestricted.
     pub(crate) fn refuse_unsubscribed_asset(&self, req: &OrderRequest) -> CoreResult<()> {
-        if crate::risk::is_close_intent(&req.internal_key) {
+        if crate::risk::is_close_order(req) {
             return Ok(());
         }
         let Some(account) = self.accounts.account(&req.account_id) else {
@@ -311,31 +310,21 @@ impl Core {
         ))
     }
 
-    /// Align order size to integer shares for venues whose executors truncate
-    /// fractional shares before submission, preventing reservation/fill drift.
+    /// Align order size to whole integer shares across BOTH DRY and LIVE
+    /// modes (zero fractional shares permitted, zero DRY/LIVE divergence),
+    /// preventing fractional-lot venue rejections and reservation/fill drift.
     pub(crate) fn align_order_size_for_venue(&self, req: &mut OrderRequest) -> CoreResult<()> {
-        let exec_venue = self.execution_venue_of(req.account_id.as_str(), &req.token_id);
-        let venue = if !exec_venue.is_empty() {
-            exec_venue
-        } else {
-            self.accounts
-                .account(&req.account_id)
-                .map(|a| a.venue.clone())
-                .unwrap_or_default()
-        };
-        if matches!(venue.as_str(), "polysimulator" | "kalshi") {
-            let truncated = req.size.trunc();
-            if truncated < Decimal::ONE {
-                return Err(CoreError::new(
-                    CoreErrorCode::InvalidParams,
-                    format!(
-                        "order size {} rounds to zero on integer-share venue {venue}",
-                        req.size
-                    ),
-                ));
-            }
-            req.size = truncated;
+        let truncated = req.size.trunc();
+        if truncated < Decimal::ONE {
+            return Err(CoreError::new(
+                CoreErrorCode::InvalidParams,
+                format!(
+                    "order size {} rounds to zero under integer-share rule",
+                    req.size
+                ),
+            ));
         }
+        req.size = truncated;
         Ok(())
     }
 
@@ -390,7 +379,7 @@ impl Core {
         now_ms: i64,
     ) -> CoreResult<()> {
         if req.side == Side::Buy
-            && !crate::risk::is_close_intent(&req.internal_key)
+            && !crate::risk::is_close_order(req)
             && let Some(reason) = self.maintenance_guard.blocks_new_entries(now_ms)
         {
             return Err(CoreError::new(CoreErrorCode::RiskRejected, reason));
@@ -405,19 +394,9 @@ impl Core {
         now_ms: i64,
         entry_gates: bool,
     ) -> CoreResult<PlaceOutcome> {
-        // #177 second layer, first enforcement point: a read-only core does not
-        // EXECUTE, and execution starts here. Refusing before `reserve` /
-        // `ome.submit` is what keeps read-only free of side effects — an order
-        // registered and then rejected would still write a row into the shared
-        // order log (a persistent write in the very mode that must not write),
-        // and an engine-driven intent in read-only mode would do that every
-        // tick. The IPC gate refuses these verbs already; this guard is the
-        // kernel-side fact for callers that never pass the gate (the strategy
-        // engine's `Core::place`, an in-process embedder).
-        let ctx = self.build_admission_context(&req, entry_gates);
-        let track_entry = ctx.entry_gates
-            && !ctx.is_hedge_taker_rescue
-            && !crate::risk::is_close_intent(&req.internal_key);
+        let ctx = self.build_admission_context(&req, entry_gates, now_ms);
+        let track_entry =
+            ctx.entry_gates && !ctx.is_hedge_taker_rescue && !crate::risk::is_close_order(&req);
         if track_entry {
             self.stats.funnel.entry_attempts += 1;
         }
@@ -442,6 +421,12 @@ impl Core {
                 return Err(e);
             }
         };
+        if let Err(e) = self.check_taker_buy_share_amplification(&ctx, &req) {
+            if track_entry {
+                self.stats.funnel.rejected_stage3_risk_route += 1;
+            }
+            return Err(e);
+        }
         match self.stage_sell_liquidity_and_gap_fill(&ctx, &req, now_ms) {
             Ok(Some(standing)) => {
                 if track_entry {
@@ -603,6 +588,41 @@ impl Core {
                 .insert((req_account_str.clone(), req_token.clone()), pred_prob);
         }
         self.emit_order(&id);
+        if !self.replay_sched()
+            && rejection.is_none()
+            && status != OrderStatus::Rejected
+            && let Some(order) = self.ome.get(&id).cloned()
+        {
+            let side_label = match order.side {
+                Side::Buy => "买入",
+                Side::Sell => "卖出",
+            };
+            let notional = (order.price * order.size).round_dp(2);
+            let venue = self
+                .accounts
+                .account(&order.account_id)
+                .map(|a| a.venue.clone())
+                .filter(|v| !v.is_empty());
+            let dir_upper = order.direction.to_ascii_uppercase();
+            self.emit_alert(blitzkrieg_market_api::SystemAlertEvent {
+                level: blitzkrieg_market_api::AlertLevel::Warn,
+                event_type: blitzkrieg_market_api::AlertEventType::OrderPlaced,
+                account_id: Some(order.account_id.as_str().to_string()),
+                venue,
+                message: format!(
+                    "{side_label} {} {} | 策略: {} | 价格: ${} × {} 股 (约 ${}) | 模式: {:?} | 状态: {:?}",
+                    order.asset,
+                    dir_upper,
+                    order.strategy,
+                    order.price.round_dp(4),
+                    order.size.round_dp(2),
+                    notional,
+                    order.mode,
+                    status,
+                ),
+                timestamp_ms: now_ms,
+            });
+        }
         if !self.config.mode.settles_locally() {
             self.order_activity_notify.notify_waiters();
         }

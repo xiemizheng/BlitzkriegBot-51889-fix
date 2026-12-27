@@ -555,11 +555,11 @@ fn unfunded_reserved_does_not_halt_entries() {
 fn reconcile_partial_gap_fill_and_vanish_books_position_and_clears_reservation() {
     let mut core = new_core();
     core.accounts.active_ledger_mut().seed(dec!(100));
-    let mut r = req("k-partial-vanish", dec!(25.5));
+    let mut r = req("k-partial-vanish", dec!(26));
     r.price = dec!(0.60);
     let (core_id, _) = core.place_pending(r, 1).unwrap();
     core.bind_venue(&core_id, "v-pv".into(), 2).unwrap();
-    assert_eq!(core.accounts.active_ledger().reserved(), dec!(15.30));
+    assert_eq!(core.accounts.active_ledger().reserved(), dec!(15.60));
 
     let snap = VenueSnapshot {
         open_order_ids: vec![],
@@ -644,5 +644,89 @@ fn venue_fee_usd_propagates_through_reconcile_gap_and_books_verbatim() {
     assert_eq!(
         core.accounts.active_ledger().model_fees_charged(),
         Decimal::ZERO
+    );
+}
+
+/// Regression: when a live Taker fill lands over User-WS before `POST /order`
+/// returns (so `bind_venue` has not yet run), the subsequent REST reconciliation
+/// sweep must recognize both the auto-bound `venue_order_id` and `ome.applied`
+/// and NEVER fold the same trade a second time as an external BUY (which used
+/// to double 5 shares into 10 shares on every Taker entry).
+#[test]
+fn reconcile_never_double_books_taker_fill_that_arrived_over_ws_before_post_ack() {
+    let mut core = new_core();
+    core.accounts.active_ledger_mut().seed(dec!(25));
+    let mut r = req("k-taker-ws-race", dec!(5));
+    r.price = dec!(0.80);
+    r.mode = FillPolicy::Taker;
+    let (core_id, _) = core.place_pending(r, 1_000).unwrap();
+
+    // 1. User-WS fill arrives BEFORE bind_venue is ever called.
+    let ws_fill = Fill {
+        order_id: "0xvenue-fak-1".into(),
+        trade_id: Some("trade-fak-1".into()),
+        token_id: "tok".into(),
+        side: Side::Buy,
+        price: dec!(0.80),
+        size: dec!(5),
+        status: FillStatus::Matched,
+        ts_ms: 1_200,
+        tx_hash: Some("0xtx-fak-1".into()),
+        maker: Some(false),
+        account_id: crate::model::default_account_id(),
+        venue_fee_usd: None,
+    };
+    core.ingest_fill(ws_fill, 1_200).unwrap();
+    assert_eq!(core.positions.open_positions().len(), 1);
+    assert_eq!(core.positions.open_positions()[0].shares, dec!(5));
+    assert_eq!(
+        core.ome.get(&core_id).unwrap().venue_order_id.as_deref(),
+        Some("0xvenue-fak-1")
+    );
+
+    // 2. REST reconciliation sweep reports the exact same trade (and even a
+    //    mismatching venue_order_id carrying the same trade_id must be deduped).
+    let snap = VenueSnapshot {
+        open_order_ids: vec![],
+        trades: vec![
+            VenueTrade {
+                venue_order_id: "0xvenue-fak-1".into(),
+                trade_id: "trade-fak-1".into(),
+                token_id: "tok".into(),
+                side: Side::Buy,
+                size: dec!(5),
+                price: dec!(0.80),
+                ts_ms: 1_200,
+                tx_hash: Some("0xtx-fak-1".into()),
+                maker: Some(false),
+                account: Some(crate::model::default_account_id()),
+                venue_fee_usd: None,
+            },
+            VenueTrade {
+                venue_order_id: "0xunrecognized-alias".into(),
+                trade_id: "trade-fak-1".into(),
+                token_id: "tok".into(),
+                side: Side::Buy,
+                size: dec!(5),
+                price: dec!(0.80),
+                ts_ms: 1_200,
+                tx_hash: Some("0xtx-fak-1".into()),
+                maker: Some(false),
+                account: Some(crate::model::default_account_id()),
+                venue_fee_usd: None,
+            },
+        ],
+        now_ms: 6_000,
+    };
+    let report = core.reconcile(snap).unwrap();
+    assert!(
+        report.unknown_fills.is_empty(),
+        "already-applied WS trade must never be treated as an unknown external fill: {:?}",
+        report.unknown_fills
+    );
+    assert_eq!(
+        core.positions.open_positions()[0].shares,
+        dec!(5),
+        "position shares must remain 5, never doubled to 10"
     );
 }
