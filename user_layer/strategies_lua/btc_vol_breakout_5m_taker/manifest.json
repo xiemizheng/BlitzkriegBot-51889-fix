@@ -4,3 +4,121 @@
   "api": "1.0",
   "entry": "strategy.lua",
   "sha256": "0281621e0a84f278596242ee2f469e38e211920ac7392d48e2ea9039f1f02d99",
+  "author": "BlitzkriegBot",
+  "description": "BTC Elevated-Volatility Momentum Breakout 5m Taker: captures delay-resilient BTC breakout continuations (v3 >= 14 bps, sop >= 8 bps, impulse >= 4 bps, ba 0.62-0.92) with -8 bps spot-reversal thesis-death exit.",
+  "holds_to_settlement": true,
+  "entry_maker": false,
+  "gate_exemptions": {
+    "timing": true,
+    "momentum": true,
+    "timing_min_time_left_sec": 25
+  },
+  "tunables": {
+    "assets": {
+      "type": "string",
+      "default": "ALL"
+    },
+    "min_tl": {
+      "type": "int",
+      "default": "25",
+      "min": "15",
+      "max": "240"
+    },
+    "max_tl": {
+      "type": "int",
+      "default": "210",
+      "min": "40",
+      "max": "285"
+    },
+    "min_v3": {
+      "type": "decimal",
+      "default": "14.0",
+      "min": "0.0",
+      "max": "120.0"
+    },
+    "max_v3": {
+      "type": "decimal",
+      "default": "160.0",
+      "min": "40.0",
+      "max": "500.0"
+    },
+    "min_sop": {
+      "type": "decimal",
+      "default": "10.0",
+      "min": "2.0",
+      "max": "60.0"
+    },
+    "min_imp": {
+      "type": "decimal",
+      "default": "4.0",
+      "min": "0.0",
+      "max": "40.0"
+    },
+    "alt_sop_scale": {
+      "type": "decimal",
+      "default": "1.50",
+      "min": "1.0",
+      "max": "3.0"
+    },
+    "btc_align_bps": {
+      "type": "decimal",
+      "default": "4.5",
+      "min": "-20.0",
+      "max": "30.0"
+    },
+    "px_min": {
+      "type": "decimal",
+      "default": "0.80",
+      "min": "0.45",
+      "max": "0.90"
+    },
+    "px_max": {
+      "type": "decimal",
+      "default": "0.91",
+      "min": "0.60",
+      "max": "0.96"
+    },
+    "max_spread": {
+      "type": "decimal",
+      "default": "0.015",
+      "min": "0.005",
+      "max": "0.12"
+    },
+    "min_ask_depth": {
+      "type": "decimal",
+      "default": "300.0",
+      "min": "0.0",
+      "max": "2000.0"
+    },
+    "td_min_tl": {
+      "type": "int",
+      "default": "25",
+      "min": "10",
+      "max": "120"
+    },
+    "td_rev_bps": {
+      "type": "decimal",
+      "default": "-8.0",
+      "min": "-40.0",
+      "max": "-2.0"
+    },
+    "taker_slip_ticks": {
+      "type": "int",
+      "default": "2",
+      "min": "0",
+      "max": "5"
+    },
+    "retry_cooldown_ms": {
+      "type": "int",
+      "default": "4000",
+      "min": "1000",
+      "max": "30000"
+    },
+    "max_round_attempts": {
+      "type": "int",
+      "default": "3",
+      "min": "1",
+      "max": "5"
+    }
+  }
+}
