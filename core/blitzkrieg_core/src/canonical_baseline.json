@@ -634,7 +634,7 @@
   },
   "graveyardEnabled": false,
   "defaultSettings": {
-    "BK_SIZE_PCT": "25",
+    "BK_SIZE_PCT": "10",
     "POLICY_BUDGET_RATIO_DEFAULT": "0.25",
     "POLICY_MAX_BUDGET_USD_DEFAULT": "10000",
     "POLICY_MAX_POSITIONS_PER_ASSET_DEFAULT": "4",
