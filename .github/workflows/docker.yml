@@ -15,7 +15,7 @@ name: Docker (multi-arch)
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, seoul-params, fix-params]
     paths:
       - "Dockerfile"
       - ".dockerignore"
@@ -32,7 +32,7 @@ permissions:
   packages: write
 
 env:
-  IMAGE: ghcr.io/${{ github.repository_owner }}/blitzkriegbot
+  IMAGE: ghcr.io/${{ github.repository_owner }}/blitzkriegbot-51889-fix
 
 jobs:
   build:
