@@ -15,7 +15,7 @@ name: Docker (multi-arch)
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, seoul-a2, fix-b2]
     paths:
       - "Dockerfile"
       - ".dockerignore"
