@@ -288,44 +288,6 @@ local function spot_vol3_bps(asset, now_ms)
     return ((hi - lo) / lo) * 10000.0
 end
 
-local function norm_cdf(x)
-    local sign = 1.0
-    if x < 0 then sign = -1.0; x = -x end
-    local t = 1.0 / (1.0 + 0.2316419 * x)
-    local poly = t * (0.319381530 + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))))
-    local pdf = 0.3989422804014327 * math.exp(-0.5 * x * x)
-    local cdf = 1.0 - pdf * poly
-    return (sign > 0) and cdf or (1.0 - cdf)
-end
-
-local function bs_fair_value(asset, dir_sign, tl_sec)
-    local op = spot_open[asset]
-    local h = spot_hist[asset]
-    if op == nil or op <= 0 or h == nil or #h < 15 or tl_sec <= 0 then return nil end
-    local cur = h[#h].p
-    if cur == nil or cur <= 0 then return nil end
-    local sq_sum, cnt = 0.0, 0
-    local start_i = math.max(2, #h - 120)
-    for i = start_i, #h do
-        local dt = (h[i].t - h[i - 1].t) / 1000.0
-        if dt >= 0.5 and h[i - 1].p > 0 and h[i].p > 0 then
-            local lr = math.log(h[i].p / h[i - 1].p)
-            sq_sum = sq_sum + (lr * lr) / dt
-            cnt = cnt + 1
-        end
-    end
-    if cnt < 10 then return nil end
-    local sig_per_s = math.sqrt(math.max(1e-12, sq_sum / cnt))
-    local rem_vol = sig_per_s * math.sqrt(math.max(1.0, tl_sec))
-    local log_m = math.log(cur / op) * dir_sign
-    return norm_cdf(log_m / math.max(1e-6, rem_vol))
-end
-
-local function pm_taker_fee(p)
-    local pq = p * (1.0 - p)
-    return 0.25 * pq * pq
-end
-
 local function reset_slot(slot)
     if slot_seen ~= slot then
         filled_cond = {}
@@ -342,17 +304,13 @@ end
 
 function bk_on_book(_update) end
 
--- reject counters: funnel observability only, never gates entries
-local function bump(t, k) t[k] = (t[k] or 0) + 1 end
-
 function bk_evaluate()
     local out = { entries = {}, exits = {}, breaks = {} }
-    local rej = {}
     local round = bk.round()
-    if round == nil or round.slot == nil or round.time_left_sec == nil then out.rejects = rej; return out end
+    if round == nil or round.slot == nil or round.time_left_sec == nil then return out end
     reset_slot(round.slot)
     local now_ms = (bk.now_ms and bk.now_ms()) or tonumber(round.now_ms) or 0
-    if now_ms <= 0 then out.rejects = rej; return out end
+    if now_ms <= 0 then return out end
 
     local hs = bk.holdings() or {}
     local held_map = {}
@@ -365,19 +323,17 @@ function bk_evaluate()
 
     local params = bk.params() or {}
     local assets_csv = str_param(params, "assets", "ALL")
-    local min_tl = int_param_num(params, "min_tl", 15)
+    local min_tl = int_param_num(params, "min_tl", 20)
     local max_tl = int_param_num(params, "max_tl", 120)
-    local min_sop = num_param(params, "min_sop", 2.0)
-    local min_d30 = num_param(params, "min_d30", -999.0)
-    local btc_align_bps = num_param(params, "btc_align_bps", -999.0)
-    local min_snr = num_param(params, "min_snr", 0.0)
+    local min_sop = num_param(params, "min_sop", 15.0)
+    local min_d30 = num_param(params, "min_d30", 1.0)
+    local btc_align_bps = num_param(params, "btc_align_bps", 3.0)
     local min_v3 = num_param(params, "min_v3", 0.0)
     local max_v3 = num_param(params, "max_v3", 260.0)
-    local px_min = num_param(params, "px_min", 0.65)
-    local px_max = num_param(params, "px_max", 0.92)
+    local px_min = num_param(params, "px_min", 0.80)
+    local px_max = num_param(params, "px_max", 0.93)
     local max_spread = num_param(params, "max_spread", 0.04)
-    local deep_ask_depth = num_param(params, "deep_ask_depth", 25.0)
-    local bs_min_edge = num_param(params, "bs_min_edge", 0.04)
+    local deep_ask_depth = num_param(params, "deep_ask_depth", 120.0)
     local thin_min_sop = num_param(params, "thin_min_sop", 20.0)
     local thin_btc_align_bps = num_param(params, "thin_btc_align_bps", 6.0)
     local thin_px_min = num_param(params, "thin_px_min", 0.80)
@@ -387,7 +343,7 @@ function bk_evaluate()
     local max_round_attempts = int_param_num(params, "max_round_attempts", 3)
 
     local markets = bk.markets()
-    if markets == nil then out.rejects = rej; return out end
+    if markets == nil then return out end
     record_spot("BTC", now_ms)
     for _, m in ipairs(markets) do
         if m.asset ~= nil then record_spot(string.upper(tostring(m.asset)), now_ms) end
@@ -406,58 +362,32 @@ function bk_evaluate()
             local m_tl = (market.expires_at_ms ~= nil and market.expires_at_ms > 0)
                 and ((market.expires_at_ms - now_ms) / 1000)
                 or round.time_left_sec
-            if m_tl < min_tl or m_tl > max_tl then
-                bump(rej, "tl_window")
-            else
+            if m_tl >= min_tl and m_tl <= max_tl then
                 local sop = spot_from_open_bps(asset)
                 local v3 = spot_vol3_bps(asset, now_ms)
-                if sop == nil or v3 == nil then
-                    bump(rej, "no_spot")
-                elseif v3 < min_v3 or v3 > max_v3 then
-                    bump(rej, "v3_band")
-                else
+                if sop ~= nil and v3 ~= nil and v3 >= min_v3 and v3 <= max_v3 then
                     local abs_sop = math.abs(sop)
-                    local snr_ok = (v3 <= 0.0) or ((abs_sop / v3) >= min_snr)
-                    if abs_sop < min_sop then
-                        bump(rej, "sop_band")
-                    elseif not snr_ok then
-                        bump(rej, "snr")
-                    else
+                    if abs_sop >= min_sop then
                         local is_up = sop > 0
                         local dir_sign = is_up and 1.0 or -1.0
-                        local btc_ok = (asset == "BTC") or (btc_align_bps <= -900.0) or (btc_sop ~= nil and (btc_sop * dir_sign) >= btc_align_bps)
+                        local btc_ok = (asset == "BTC") or (btc_sop == nil) or ((btc_sop * dir_sign) >= btc_align_bps)
                         local d30 = spot_ret_bps(asset, now_ms, 30000) * dir_sign
-                        local r5 = spot_ret_bps(asset, now_ms, 5000) * dir_sign
-                        if not btc_ok then
-                            bump(rej, "btc_align")
-                        elseif d30 < min_d30 or r5 < 0.0 then
-                            bump(rej, "r30")
-                        else
-                            local fv = bs_fair_value(asset, dir_sign, m_tl)
+                        if btc_ok and d30 >= min_d30 then
                             local tok = is_up and market.up_token or market.down_token
-                            if tok == nil then
-                                bump(rej, "no_spot")
-                            elseif fv == nil then
-                                bump(rej, "bs_edge")
-                            else
+                            if tok ~= nil then
                                 local b = bk.book(tok)
-                                if b == nil or b.fresh ~= true then
-                                    bump(rej, "book_stale")
-                                else
+                                if b ~= nil and b.fresh == true then
                                     local bb = tonumber(b.best_bid)
                                     local ba = tonumber(b.best_ask)
                                     local ad = tonumber(b.ask_depth) or 0.0
-                                    if bb == nil or ba == nil or bb <= 0 or ba < bb or ad < deep_ask_depth then
-                                        bump(rej, "depth")
-                                    elseif (ba - bb) > max_spread then
-                                        bump(rej, "spread")
-                                    elseif ba < px_min or ba > px_max then
-                                        bump(rej, "px_band")
-                                    else
-                                        local bs_edge = fv - ba - pm_taker_fee(ba)
-                                        if bs_edge < bs_min_edge then
-                                            bump(rej, "bs_edge")
-                                        else
+                                    if bb ~= nil and ba ~= nil and bb > 0 and ba >= bb and (ba - bb) <= max_spread then
+                                        local is_thin = ((ba - bb) > 0.015) or (ad < deep_ask_depth)
+                                        local eff_sop = is_thin and math.max(min_sop, thin_min_sop) or min_sop
+                                        local eff_btc = is_thin and math.max(btc_align_bps, thin_btc_align_bps) or btc_align_bps
+                                        local eff_px_min = is_thin and math.max(px_min, thin_px_min) or px_min
+                                        local eff_max_tl = is_thin and math.min(max_tl, thin_max_tl) or max_tl
+                                        local eff_btc_ok = (asset == "BTC") or (btc_sop == nil) or ((btc_sop * dir_sign) >= eff_btc)
+                                        if abs_sop >= eff_sop and eff_btc_ok and m_tl <= eff_max_tl and ba >= eff_px_min and ba <= px_max then
                                             attempt_cond[cid] = {
                                                 count = (att and att.count or 0) + 1,
                                                 last_ms = now_ms,
@@ -465,7 +395,7 @@ function bk_evaluate()
                                             out.entries[#out.entries + 1] = {
                                                 token = tok,
                                                 price = marketable_taker_px(ba, px_max, taker_slip_ticks),
-                                                reason = "late-bs-fair-value-taker",
+                                                reason = "late-taker-sol-xrp",
                                             }
                                         end
                                     end
@@ -477,7 +407,6 @@ function bk_evaluate()
             end
         end
     end
-    out.rejects = rej
     return out
 end
 

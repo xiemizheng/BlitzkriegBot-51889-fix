@@ -1,9 +1,9 @@
 {
   "name": "elevated_vol_breakout_maker",
-  "version": "0.1.1",
+  "version": "0.1.0",
   "api": "1.0",
   "entry": "strategy.lua",
-  "sha256": "8507a5729ea2211ff81725759d3c4a7a1f6b6ead68bd05921656c22d3b2b24a6",
+  "sha256": "1da864d1c3054720163f5407cd541d0eea728df4d2d6ddabecdcde1b16d754e5",
   "author": "BlitzkriegBot",
   "description": "[Elevated Volatility (60-230s Left)] Elevated-volatility pure Maker (0.80-0.94, spread <= 0.03, BTC/ETH core) with -10 bps spot-reversal thesis-death exit.",
   "holds_to_settlement": true,
@@ -22,7 +22,7 @@
     },
     "max_px": {
       "type": "decimal",
-      "default": "0.88",
+      "default": "0.94",
       "min": "0.05",
       "max": "0.98"
     },
@@ -40,7 +40,7 @@
     },
     "max_spread": {
       "type": "decimal",
-      "default": "0.045",
+      "default": "0.015",
       "min": "0.005",
       "max": "0.15"
     },

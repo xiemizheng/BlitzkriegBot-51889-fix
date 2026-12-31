@@ -179,8 +179,7 @@ local function asset_allowed(asset, csv)
 end
 
 local open_spot = {}
-local filled_cond = {}
-local attempt_cond = {}
+local traded_cond = {}
 local slot_seen = nil
 
 local function num_param(params, key, fallback)
@@ -219,8 +218,7 @@ end
 function bk_on_round(round)
     if round ~= nil and round.slot ~= nil and round.slot ~= slot_seen then
         open_spot = {}
-        filled_cond = {}
-        attempt_cond = {}
+        traded_cond = {}
         slot_seen = round.slot
     end
 end
@@ -228,85 +226,49 @@ end
 function bk_on_book(_update)
 end
 
--- reject counters: funnel observability only, never gates entries
-local function bump(t, k) t[k] = (t[k] or 0) + 1 end
-
 function bk_evaluate()
     local out = { entries = {}, exits = {}, breaks = {} }
-    local rej = {}
     local round = bk.round()
-    if round == nil or round.slot == nil or round.time_left_sec == nil then out.rejects = rej; return out end
+    if round == nil or round.slot == nil or round.time_left_sec == nil then return out end
     if slot_seen ~= round.slot then
         open_spot = {}
-        filled_cond = {}
-        attempt_cond = {}
+        traded_cond = {}
         slot_seen = round.slot
     end
     local now_ms = (bk.now_ms and bk.now_ms()) or tonumber(round.now_ms) or 0
-    if now_ms <= 0 then out.rejects = rej; return out end
-
-    local hs = bk.holdings and bk.holdings() or {}
-    local held_map = {}
-    for _, h in ipairs(hs) do
-        if h.condition_id ~= nil then
-            held_map[h.condition_id] = true
-            filled_cond[h.condition_id] = true
-        end
-    end
+    if now_ms <= 0 then return out end
 
     local params = bk.params() or {}
-    local min_px = num_param(params, "min_px", 0.78)
-    local max_px = num_param(params, "max_px", 0.85)
-    local min_tl = int_param_num(params, "min_time_left", 30)
+    local min_px = num_param(params, "min_px", 0.85)
+    local max_px = num_param(params, "max_px", 0.92)
+    local min_tl = int_param_num(params, "min_time_left", 45)
     local max_tl = int_param_num(params, "max_time_left", 240)
-    local max_spread = num_param(params, "max_spread", 0.045)
+    local max_spread = num_param(params, "max_spread", 0.015)
     local min_ask_depth = num_param(params, "min_ask_depth", 200.0)
-    local min_sop = num_param(params, "min_spot_open_bps", 22.0)
-    local alt_sop_scale = num_param(params, "alt_sop_scale", 1.50)
-    local btc_align_bps = num_param(params, "btc_align_bps", 6.0)
-    local retry_cooldown_ms = int_param_num(params, "retry_cooldown_ms", 4000)
-    local max_round_attempts = int_param_num(params, "max_round_attempts", 3)
+    local min_sop = num_param(params, "min_spot_open_bps", 30.0)
     local assets_csv = (params and params.assets and params.assets ~= "") and tostring(params.assets) or "ALL"
 
     local markets = bk.markets() or {}
     local spot_now = {}
-    local btc_sp = read_spot_num("BTC:RAW") or read_spot_num("BTC")
-    if btc_sp ~= nil then
-        spot_now["BTC"] = btc_sp
-        if open_spot["BTC"] == nil then open_spot["BTC"] = btc_sp end
-    end
     for _, m in ipairs(markets) do
-        local sym = m.asset and string.upper(tostring(m.asset)) or nil
-        if sym ~= nil then
-            local sp = read_spot_num(sym .. ":RAW") or read_spot_num(sym)
-            if sp ~= nil then
-                spot_now[sym] = sp
-                if open_spot[sym] == nil then open_spot[sym] = sp end
-            end
+        local sp = read_spot_num(m.asset .. ":RAW") or read_spot_num(m.asset)
+        if sp ~= nil then
+            spot_now[m.asset] = sp
+            if open_spot[m.asset] == nil then open_spot[m.asset] = sp end
         end
-    end
-    local btc_sop = nil
-    if spot_now["BTC"] ~= nil and open_spot["BTC"] ~= nil and open_spot["BTC"] > 0 then
-        btc_sop = ((spot_now["BTC"] - open_spot["BTC"]) / open_spot["BTC"]) * 10000.0
     end
 
     for _, market in ipairs(markets) do
-        local asset = market.asset and string.upper(tostring(market.asset)) or nil
         local cid = market.condition_id
-        local sp = asset ~= nil and spot_now[asset] or nil
-        local osp = asset ~= nil and open_spot[asset] or nil
-        local att = cid ~= nil and attempt_cond[cid] or nil
-        local retry_ok = (att == nil)
-            or (att.count < max_round_attempts and (now_ms - att.last_ms) >= retry_cooldown_ms)
-        if asset_allowed(asset, assets_csv) and cid ~= nil and sp ~= nil and osp ~= nil and osp > 0
-            and not filled_cond[cid] and not held_map[cid] and retry_ok
+        local sp = spot_now[market.asset]
+        local osp = open_spot[market.asset]
+        if asset_allowed(market.asset, assets_csv) and cid ~= nil and sp ~= nil and osp ~= nil and osp > 0
+            and not traded_cond[cid] and not held_condition(cid)
         then
             local m_tl = (market.expires_at_ms ~= nil and market.expires_at_ms > 0)
                 and ((market.expires_at_ms - now_ms) / 1000)
                 or round.time_left_sec
-            if m_tl < min_tl or m_tl > max_tl then
-                bump(rej, "tl_window")
-            else
+            if m_tl >= min_tl and m_tl <= max_tl then
                 local legs = {
                     { token = market.up_token, is_up = true },
                     { token = market.down_token, is_up = false },
@@ -316,62 +278,35 @@ function bk_evaluate()
                     local is_up = legs[i].is_up
                     if tok ~= nil then
                         local b = bk.book(tok)
-                        if b == nil or b.fresh ~= true then
-                            bump(rej, "book_stale")
-                        else
+                        if b ~= nil and b.fresh == true then
                             local bb = tonumber(b.best_bid)
                             local ba = tonumber(b.best_ask)
                             local ad = tonumber(b.ask_depth) or 0.0
-                            if bb == nil or ba == nil or bb <= 0 or ba < bb or ad < min_ask_depth then
-                                bump(rej, "depth")
-                            else
+                            if bb ~= nil and ba ~= nil and bb > 0 and ba >= bb and ad >= min_ask_depth then
                                 local spread = ba - bb
                                 local dir_sign = is_up and 1.0 or -1.0
                                 local s_open = ((sp - osp) / osp) * 10000.0 * dir_sign
-                                local scale = (asset == "BTC") and 1.0 or alt_sop_scale
-                                local req_sop = min_sop * scale
-                                local btc_ok = (asset == "BTC")
-                                    or (btc_sop ~= nil and (btc_sop * dir_sign) >= btc_align_bps)
                                 local maker_px = (ba > bb) and math.min(bb, ba - 0.01) or bb
-                                local eff_max_px = (m_tl <= 45) and math.max(max_px, 0.90) or max_px
-                                if btc_ok
-                                    and spread <= max_spread
+                                if spread <= max_spread
                                     and maker_px >= min_px
-                                    and maker_px <= eff_max_px
-                                    and ba <= eff_max_px
-                                    and s_open >= req_sop
+                                    and maker_px <= max_px
+                                    and s_open >= min_sop
                                 then
-                                    attempt_cond[cid] = {
-                                        count = (att and att.count or 0) + 1,
-                                        last_ms = now_ms,
-                                    }
+                                    traded_cond[cid] = true
                                     out.entries[#out.entries + 1] = {
                                         token = tok,
                                         price = fmt_px(maker_px),
                                         reason = "mined-panic-flight-winner-g1-1",
                                     }
                                     break
-                                elseif not btc_ok then
-                                    bump(rej, "btc_align")
-                                elseif spread > max_spread then
-                                    bump(rej, "spread")
-                                elseif not (maker_px >= min_px and maker_px <= eff_max_px and ba <= eff_max_px) then
-                                    bump(rej, "px_band")
-                                else
-                                    bump(rej, "sop_band")
                                 end
                             end
                         end
                     end
                 end
             end
-        elseif asset_allowed(asset, assets_csv) and cid ~= nil
-            and not filled_cond[cid] and not held_map[cid] and retry_ok
-        then
-            bump(rej, "no_spot")
         end
     end
-    out.rejects = rej
     return out
 end
 
